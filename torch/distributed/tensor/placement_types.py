@@ -1097,10 +1097,23 @@ class _StridedShard(torch._C._distributed.StridedShard):
             contiguous (bool, optional): when True, the returned shard is made contiguous.
             clone (bool, optional): when True, the returned shard is cloned.
         """
-        shards, _ = self._split_tensor(
-            tensor, num_chunks, with_padding=with_padding, contiguous=False
-        )
-        result = shards[index]
+        if isinstance(index, int) or with_padding:
+            shards, _ = self._split_tensor(
+                tensor, num_chunks, with_padding=with_padding, contiguous=False
+            )
+            result = shards[index]
+        else:
+            # A symbolic index (the mesh coordinate under compile_on_one_rank)
+            # cannot pick from a list of shards, so take its piece of every
+            # split_factor group, which is what _split_tensor concatenates.
+            shard = Shard(self.dim)
+            pieces = [
+                shard._select_split_tensor(
+                    group, num_chunks, index, with_padding=False, clone=False
+                )
+                for group in Shard._custom_chunk(tensor, self.split_factor, self.dim)
+            ]
+            result = torch.cat(pieces, dim=self.dim)
         if clone:
             result = result.clone()
         elif contiguous:
@@ -1228,7 +1241,7 @@ class _StridedShard(torch._C._distributed.StridedShard):
             logical_dim_size,
             num_chunks,
             rank=0,
-            offset_mode=_StridedShardOffsetMode.ALL,
+            offset_mode=_StridedShardOffsetMode.NONE,
         )
         local_pad_size = max_chunk_size - local_tensor.size(self.dim)
         local_tensor_padded = pad_tensor(local_tensor, self.dim, local_pad_size)
@@ -1358,7 +1371,9 @@ class _StridedShard(torch._C._distributed.StridedShard):
             rank (RankType): The rank index to compute the shard for.
             offset_mode (_StridedShardOffsetMode): Controls offset materialization.
                 FIRST returns only the first offset as an int, ALL returns all offsets
-                as a list, and NONE skips offset materialization. Defaults to FIRST.
+                as a list, and NONE skips offset materialization; with a symbolic
+                size or rank, NONE computes the size without guarding on it.
+                Defaults to FIRST.
 
         Returns:
             tuple: A tuple containing:
@@ -1371,15 +1386,24 @@ class _StridedShard(torch._C._distributed.StridedShard):
         offset_mode = _StridedShardOffsetMode(offset_mode)
         from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
+        unbacked_size = isinstance(curr_local_size, torch.SymInt) and bool(
+            free_unbacked_symbols(curr_local_size.node.expr)
+        )
+        # A size-only query with a symbolic size or rank takes the closed form
+        # below: the index-tensor path guards on the size (one recompile per
+        # size) and cannot index its list of shards with an unbacked rank.
+        symbolic_size_only = offset_mode is _StridedShardOffsetMode.NONE and (
+            isinstance(curr_local_size, torch.SymInt) or isinstance(rank, torch.SymInt)
+        )
         if (
-            offset_mode is not _StridedShardOffsetMode.FIRST
-            and isinstance(curr_local_size, torch.SymInt)
-            and free_unbacked_symbols(curr_local_size.node.expr)
-        ):
+            offset_mode is not _StridedShardOffsetMode.FIRST and unbacked_size
+        ) or symbolic_size_only:
             split_factor = self.split_factor
             split_factor_int = self._split_factor_int()
             offset = None if offset_mode is _StridedShardOffsetMode.NONE else []
-            if _hint_proves_even_shard(curr_local_size, split_factor * num_chunks):
+            if unbacked_size and _hint_proves_even_shard(
+                curr_local_size, split_factor * num_chunks
+            ):
                 # pyrefly: ignore[bad-return]
                 return (
                     curr_local_size // num_chunks,

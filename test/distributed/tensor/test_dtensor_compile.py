@@ -720,6 +720,103 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         )
         self.assertEqual(out.shape, (global_bs * slen, dim))
 
+    def test_strided_shard_to_replicate(self):
+        # Gathering a _StridedShard needs only the padded chunk size. Reading
+        # it must not materialize rank 0's offsets, whose unbacked SymInts never
+        # reach the graph outputs.
+        dist.destroy_process_group()
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+
+        def make_fn(mesh, src):
+            def fn(local):
+                dt = DTensor.from_local(
+                    local, mesh, src, shape=(12, 4), stride=(4, 1), run_check=False
+                )
+                return dt.redistribute(mesh, (Replicate(),) * mesh.ndim).to_local()
+
+            return fn
+
+        mesh_1d = init_device_mesh(self.device_type, (4,))
+        mesh_2d = init_device_mesh(self.device_type, (2, 2))
+        for fn, local_rows in (
+            (make_fn(mesh_1d, (_StridedShard(0, split_factor=2),)), 3),
+            (make_fn(mesh_2d, (_StridedShard(0, split_factor=3), Replicate())), 6),
+        ):
+            torch._dynamo.reset()
+            compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+            self.assertEqual(compiled_fn(torch.randn(local_rows, 4)).shape, (12, 4))
+
+    def test_strided_shard_select_compile_on_one_rank(self):
+        # Under compile_on_one_rank the mesh coordinate is an unbacked SymInt,
+        # so picking this rank's _StridedShard piece cannot index a list of
+        # shards. The compiled graph must still match eager on every rank.
+        def make_fn(mesh, dst):
+            def fn(local):
+                dt = DTensor.from_local(local, mesh, (Replicate(),) * 2)
+                return dt.redistribute(mesh, dst).to_local()
+
+            return fn
+
+        x = torch.arange(30.0).reshape(5, 6)
+        targets = (
+            (Replicate(), _StridedShard(0, split_factor=2)),
+            (_StridedShard(0, split_factor=3), Replicate()),
+            (Replicate(), _StridedShard(1, split_factor=2)),
+        )
+        for rank in range(4):
+            dist.destroy_process_group()
+            dist.init_process_group("fake", store=FakeStore(), rank=rank, world_size=4)
+            mesh = init_device_mesh(self.device_type, (2, 2))
+            for dst in targets:
+                fn = make_fn(mesh, dst)
+                torch._dynamo.reset()
+                with torch.compiler.config.patch(compile_on_one_rank=True):
+                    compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+                    self.assertEqual(compiled_fn(x), fn(x))
+
+    def test_strided_shard_not_shard_order_redistribute(self):
+        # _StridedShard(0, sf=3) is not a shard order on a 2x2 mesh, so the greedy
+        # planner computes mesh dim 1's logical shape from it. That must neither
+        # specialize a dynamic size nor need a concrete mesh coordinate.
+        dist.destroy_process_group()
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+        mesh = init_device_mesh(self.device_type, (2, 2))
+        strided = _StridedShard(0, split_factor=3)
+
+        def make_fn(src, dst, local_to_global):
+            def fn(local):
+                shape = (local.shape[0] * local_to_global, local.shape[1])
+                dt = DTensor.from_local(
+                    local, mesh, src, shape=shape, stride=(shape[1], 1), run_check=False
+                )
+                return dt.redistribute(mesh, dst).to_local()
+
+            return fn
+
+        gather_fn = make_fn((strided, Shard(0)), (strided, Replicate()), 4)
+        chunk_fn = make_fn((strided, Replicate()), (strided, Shard(1)), 2)
+        for compile_on_one_rank in (False, True):
+            torch._dynamo.reset()
+            with torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank):
+                out = torch.compile(gather_fn, backend="aot_eager", fullgraph=True)(
+                    torch.randn(3, 4)
+                )
+                self.assertEqual(out.shape, (6, 4))
+                out = torch.compile(chunk_fn, backend="aot_eager", fullgraph=True)(
+                    torch.randn(3, 4)
+                )
+                self.assertEqual(out.shape, (3, 2))
+
+        # chunk_fn never reads mesh dim 1's logical shape, so a recompile across
+        # sizes with different divisibility by 3 * 2 could only come from
+        # computing it.
+        torch._dynamo.reset()
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled_fn = torch.compile(chunk_fn, backend=cnt, fullgraph=True, dynamic=True)
+        for n in (3, 4, 5, 7):
+            self.assertEqual(compiled_fn(torch.randn(n, 4)).shape, (n, 2))
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_device_mesh_compile(self):
         def fn(x: DeviceMesh):
             # test size()
