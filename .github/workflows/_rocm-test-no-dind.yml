@@ -89,9 +89,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          repository="pytorch/ci-image"
           name="${ECR_IMAGE%:*}"
           tag="${ECR_IMAGE##*:}"
+          # Trusted images (main, release, nightly and v* tags) are mirrored to
+          # their own GHCR package, which PR runs can't write
+          repository="pytorch/ci-image"
+          if [[ "${name}" == */trusted/ci-image ]]; then
+            repository="pytorch/trusted/ci-image"
+          fi
           if [[ "${name}" != "ci-image" && "${name}" != */ci-image ]] || [[ -z "${tag}" || "${tag}" == "${ECR_IMAGE}" ]]; then
             echo "::error::docker-image '${ECR_IMAGE}' is not a ci-image:<tag> reference; only ci-image tags are mirrored to GHCR."
             exit 1
