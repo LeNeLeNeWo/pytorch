@@ -939,6 +939,31 @@ class TestExpandPlaceholder(TestCase):
             "Expected a strategy with Partial('sum') output for mul.out",
         )
 
+    def test_out_variant_masked_outputs_leave_out_args_unchanged(self):
+        mesh = DeviceMesh("cpu", mesh=torch.arange(4))
+        x = TensorMeta(torch.Size([4, 8, 3]), (24, 3, 1), torch.float32)
+        vec = TensorMeta(torch.Size([8]), (1,), torch.float32)
+        shard_rule = (Shard(1), Shard(0), Shard(0))
+        for mask in ([True, False, False], [False, True, True], [False, False, False]):
+            with self.subTest(mask=mask):
+                # Masked outputs leave their out args alone, any placement works.
+                plcs = [p if m else Replicate() for p, m in zip(shard_rule, mask)]
+                metas = (x, vec, vec)
+                outs = [DTensorSpec(mesh, (p,), m) for p, m in zip(plcs, metas)]
+                inputs = [DTensorSpec(mesh, (Shard(1),), x)] * 2
+                inputs += [DTensorSpec(mesh, (Shard(0),), vec)] * 5
+                op_schema = OpSchema(
+                    torch.ops.aten.native_batch_norm_backward.out,
+                    (*inputs, True, 1e-5, mask),
+                    {f"out{i}": spec for i, spec in enumerate(outs)},
+                )
+                sharding_prop = DTensor._op_dispatcher.sharding_propagator
+                result = sharding_prop.propagate_op_sharding_non_cached(op_schema)
+                self.assertEqual(
+                    [s.placements for s in result.output_spec],
+                    [s.placements for s in outs],
+                )
+
     def test_expand_multi_output_strategy(self):
         """Test expanding single-dim strategies for multi-output ops.
 

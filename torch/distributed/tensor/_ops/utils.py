@@ -616,10 +616,10 @@ def expand_to_full_mesh_op_strategy(
                 if isinstance(out_arg, OpStrategy):
                     output_spec = spec_list[out_arg_idx]
                     out_arg_spec = out_arg.strategies[0].output_spec
-                    if (
-                        output_spec is None
-                        or output_spec.placements != out_arg_spec.placements
-                    ):
+                    if output_spec is None:
+                        # A masked output leaves its out arg as is.
+                        spec_list[out_arg_idx] = out_arg_spec
+                    elif output_spec.placements != out_arg_spec.placements:
                         mismatched_out_arg = True
                         break
                 out_arg_idx += 1

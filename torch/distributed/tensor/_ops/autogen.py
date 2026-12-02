@@ -23,7 +23,7 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
     _SingleDimStrategyFunc,
     _SingleDimStrategyInfo,
 )
-from torch.distributed.tensor.placement_types import Placement
+from torch.distributed.tensor.placement_types import Placement, Replicate
 
 
 def _tensor_schema_count(schema_values: Sequence[Any]) -> int:
@@ -408,8 +408,11 @@ def _make_out_variant_strategy_fn(
         if tensor_count == 0:
             return []
         if tensor_count > 1 and len(output_arg_names) == 1:
-            return [rule[i] for i in range(base_num_outputs)]
-        return [rule[output_arg_to_index[arg_name]]]
+            placements = [rule[i] for i in range(base_num_outputs)]
+        else:
+            placements = [rule[output_arg_to_index[arg_name]]]
+        # A masked output is None in the base rule, but its out arg is still an input.
+        return [Replicate() if p is None else p for p in placements]
 
     def strategy(
         op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
