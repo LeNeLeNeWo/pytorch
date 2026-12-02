@@ -58,6 +58,9 @@ on:
       ci-docker-hash:
         description: "Git tree hash of .ci/docker, used as the suffix of CI docker image tags"
         value: ${{ jobs.runner-determinator.outputs.ci-docker-hash }}
+      ci-docker-prefix:
+        description: '"trusted/" to pull CI images from pytorch/trusted/ci-image, empty for pytorch/ci-image'
+        value: ${{ jobs.runner-determinator.outputs.ci-docker-prefix }}
 
 jobs:
   runner-determinator:
@@ -71,6 +74,7 @@ jobs:
       scale-config-label-type: ${{ steps.set-condition.outputs.scale-config-label-type }}
       lf-runners: ${{ steps.set-condition.outputs.lf-runners }}
       ci-docker-hash: ${{ steps.ci-docker-hash.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ steps.ci-docker-hash.outputs.ci-docker-prefix }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       ISSUE_NUMBER: ${{ inputs.issue_number }}
@@ -143,8 +147,25 @@ jobs:
       - name: Compute .ci/docker tree hash
         id: ci-docker-hash
         shell: bash
+        env:
+          TRUSTED_REF: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) }}
+          # main, or the release branch a PR targets. Stacked PRs target another
+          # PR's branch, whose tree no trusted build has, so they compare with main.
+          BASE_REF: ${{ (github.base_ref == 'main' || startsWith(github.base_ref, 'release/')) && github.base_ref || 'main' }}
         run: |
-          echo "ci-docker-hash=$(git -C pr-head rev-parse HEAD:.ci/docker)" >> "$GITHUB_OUTPUT"
+          hash="$(git -C pr-head rev-parse HEAD:.ci/docker)"
+          echo "ci-docker-hash=${hash}" >> "$GITHUB_OUTPUT"
+
+          # The trusted images (pytorch/trusted/ci-image) hold every tree main and
+          # release have built: use them there and on PRs that don't change
+          # .ci/docker. PRs that do use their own images in pytorch/ci-image.
+          base_hash="$(git -C pr-head fetch --quiet --depth=1 --filter=blob:none origin "${BASE_REF}" &&
+            git -C pr-head rev-parse FETCH_HEAD:.ci/docker)" || base_hash=""
+          prefix=""
+          if [[ "${TRUSTED_REF}" == "true" || "${hash}" == "${base_hash}" ]]; then
+            prefix="trusted/"
+          fi
+          echo "ci-docker-prefix=${prefix}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         run: python3 -m pip install urllib3==1.26.18 PyGithub==2.3.0
