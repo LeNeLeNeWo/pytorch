@@ -5,12 +5,15 @@ import contextlib
 import dataclasses
 import itertools
 import math
+import unittest.mock
 from collections.abc import Callable
 from typing import cast
 
 import torch
 import torch.distributed as dist
 from torch import rand, randn, Tensor
+from torch._dispatch.python import enable_python_dispatcher
+from torch._dynamo.source import LocalSource
 from torch.distributed.tensor import (
     DeviceMesh,
     distribute_tensor,
@@ -25,6 +28,7 @@ from torch.distributed.tensor._dtensor_spec import (
     ShardOrderEntry,
     TensorMeta,
 )
+from torch.distributed.tensor._op_schema import OpSchema
 from torch.distributed.tensor._ops._view_ops import (
     _ViewShardingPropagator,
     Broadcast,
@@ -45,6 +49,7 @@ from torch.distributed.tensor.placement_types import (
     _StridedShard,
     Placement,
 )
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_utils import run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
@@ -984,6 +989,375 @@ class TestViewOps(DTensorContinuousTestBase):
             self.assertIsInstance(embedded.placements[1], mask_partial)
             with self.assertRaisesRegex(RuntimeError, "is invalid for input"), mode:
                 op(embedded, [4, 3, -1])
+
+    def test_view_copy_out_index_runs_are_bounded(self):
+        """Checking an out= plan costs index runs that grow with the shards, not with the
+        split factors times the runs. Above the run limit, cheap checks still reject a
+        wrong plan, and a plan they don't reject keeps the decomposition's args.
+        """
+        from torch.distributed.tensor._ops.utils import _cached_out_plan_status
+
+        aten = torch.ops.aten
+        mesh_2d = init_device_mesh(self.device_type, (self.world_size // 2, 2))
+        split_factor = 64
+        x = torch.arange(float(self.world_size * split_factor * 2))
+        meta = TensorMeta(x.shape, x.stride(), x.dtype)
+        strided = (_StridedShard(0, split_factor=split_factor),) * 2
+        spec = DTensorSpec(
+            mesh_2d, strided, meta, use_strided_shard_as_shard_order=False
+        )
+        replicated = DTensorSpec(mesh_2d, (Replicate(),) * 2, meta)
+        local = redistribute_local_tensor(x, replicated, spec)
+        runs_computed = []
+        concrete_shard_runs = torch.distributed.tensor._utils._concrete_shard_runs
+
+        def counting(*args):
+            runs = concrete_shard_runs(*args)
+            runs_computed.append(len(runs))
+            return runs
+
+        for out_placements, max_runs in ((strided, 0), ((Shard(0),) * 2, split_factor)):
+            with self.subTest(out_placements=out_placements):
+                _clear_sharding_prop_cache()
+                _cached_out_plan_status.cache_clear()
+                runs_computed.clear()
+                dt = DTensor(local, spec, requires_grad=False)
+                out_spec = DTensorSpec(
+                    mesh_2d,
+                    out_placements,
+                    meta,
+                    use_strided_shard_as_shard_order=False,
+                )
+                out = DTensor(
+                    redistribute_local_tensor(
+                        torch.zeros_like(x), replicated, out_spec
+                    ),
+                    out_spec,
+                    requires_grad=False,
+                )
+                with unittest.mock.patch(
+                    "torch.distributed.tensor._utils._concrete_shard_runs", counting
+                ):
+                    try:
+                        aten.view_copy.out(dt, [-1], out=out)
+                    except RuntimeError:
+                        pass
+                self.assertLessEqual(max(runs_computed, default=0), max_runs)
+
+        rows, cols = 65537, 4 * self.world_size
+        x = torch.arange(rows * cols).reshape(rows, cols)
+        meta = TensorMeta(x.shape, x.stride(), x.dtype)
+        replicated = DTensorSpec(mesh_2d, (Replicate(),) * 2, meta)
+        shard_order = (ShardOrderEntry(tensor_dim=1, mesh_dims=(1, 0)),)
+        spec = DTensorSpec(mesh_2d, (Shard(1),) * 2, meta, shard_order=shard_order)
+        dt = DTensor(
+            redistribute_local_tensor(x, replicated, spec), spec, requires_grad=False
+        )
+        out = distribute_tensor(torch.zeros_like(x), mesh_2d, [Shard(1)] * 2)
+        over_limit = []
+        flat_index_runs = torch.distributed.tensor._utils._flat_index_runs
+
+        def recording_flat_index_runs(*args):
+            runs = flat_index_runs(*args)
+            over_limit.append(runs is None)
+            return runs
+
+        with self.subTest("columns in another shard order, above the run limit"):
+            _cached_out_plan_status.cache_clear()
+            with unittest.mock.patch(
+                "torch.distributed.tensor._utils._flat_index_runs",
+                recording_flat_index_runs,
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "no input placements give each"
+                ):
+                    aten.view_copy.out(dt, [rows, -1], out=out)
+            self.assertIn(True, over_limit)
+        with self.subTest("a plan the run limit leaves undecided keeps its args"):
+            _cached_out_plan_status.cache_clear()
+            mesh = init_device_mesh(self.device_type, (self.world_size,))
+            x = torch.arange(8.0 * self.world_size).reshape(2 * self.world_size, 4)
+            dt = distribute_tensor(x, mesh, [Shard(0)])
+            out = distribute_tensor(torch.zeros(x.numel()), mesh, [Shard(0)])
+            with (
+                unittest.mock.patch(
+                    "torch.distributed.tensor._utils._flat_index_form",
+                    lambda *args: object(),
+                ),
+                unittest.mock.patch(
+                    "torch.distributed.tensor._utils._flat_index_runs",
+                    lambda *args: None,
+                ),
+            ):
+                self.assertIs(aten.view_copy.out(dt, [-1], out=out), out)
+                with self.assertRaisesRegex(RuntimeError, "is invalid for input"):
+                    aten.view_copy.out(dt, [x.numel()], out=out)
+            self.assertEqual(out.full_tensor(), x.view(-1))
+
+    def test_out_plan_status_pairs_expanded_dims_from_the_right(self):
+        """expand_copy.out lines the input's dims up with out's trailing dims, so an
+        input sharded like out's new leading dim doesn't prove the plan."""
+        from torch.distributed.tensor._ops._view_ops import _expand_copy_writes_out
+        from torch.distributed.tensor._ops.utils import _out_plan_status
+
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+
+        def spec(shape, placement):
+            meta = TensorMeta(
+                torch.Size(shape), torch.empty(shape).stride(), torch.float
+            )
+            return DTensorSpec(mesh, (placement,), meta)
+
+        input_spec = spec((n,), Shard(0))
+        for out_placement, expected in ((Shard(0), False), (Shard(1), True)):
+            with self.subTest(out_placement=out_placement):
+                out_spec = spec((n, n), out_placement)
+                schema = OpSchema(
+                    torch.ops.aten.expand_copy.out,
+                    (input_spec, [n, n]),
+                    {"out": out_spec},
+                )
+                status = _out_plan_status(
+                    _expand_copy_writes_out, schema, input_spec, out_spec
+                )
+                self.assertIs(status, expected)
+
+    def test_view_copy_and_expand_copy_out_keep_out_placements(self):
+        """view_copy.out and expand_copy.out write each rank's part of out in place, with
+        out's placements in the cache key, and raise instead of writing wrong local results
+        or resizing out. Symbolic sizes and ambiguous encoded layouts keep the
+        decomposition's plan and args unless every reading disproves the plan.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+        mesh_2d = init_device_mesh(self.device_type, (n // 2, 2))
+        x = torch.arange(8 * n, dtype=torch.float).reshape(2 * n, 4)
+        col = torch.arange(n, dtype=torch.float).reshape(n, 1)
+        rows = torch.arange(4 * n - 2, dtype=torch.float).reshape(2 * n - 1, 2)
+        cases = [
+            (aten.view_copy.out, mesh, x, [Shard(0)], [8 * n], [Shard(0)], 0),
+            (aten.view_copy.out, mesh, x, [Shard(0)], [n, 8], [Shard(0)], 0),
+            (aten.view_copy.out, mesh, x, [Replicate()], [8 * n], [Shard(0)], 0),
+            (aten.view_copy.out, mesh, x, [Shard(1)], [8 * n], [Replicate()], 1),
+            (aten.view_copy.out, mesh, rows, [Shard(0)], [4 * n - 2], [Shard(0)], 0),
+            (
+                aten.view_copy.out,
+                mesh_2d,
+                x,
+                [Shard(0)] * 2,
+                [8 * n],
+                [Shard(0)] * 2,
+                0,
+            ),
+            (aten.expand_copy.out, mesh, col, [Shard(0)], [n, 4], [Shard(0)], 0),
+            (
+                aten.expand_copy.out,
+                mesh_2d,
+                col,
+                [Shard(0), Replicate()],
+                [2, n, 4],
+                [Shard(1), Replicate()],
+                0,
+            ),
+        ]
+        for op, case_mesh, t, placements, size, out_placements, comms in cases:
+            with self.subTest(op=op, shape=t.shape, size=size, placements=placements):
+                expected = op.overloadpacket.default(t, size)
+                dt = distribute_tensor(t, case_mesh, placements)
+                out = distribute_tensor(
+                    torch.zeros_like(expected), case_mesh, out_placements
+                )
+                with CommDebugMode() as comm_mode:
+                    self.assertIs(op(dt, size, out=out), out)
+                self.assertEqual(comm_mode.get_total_counts(), comms)
+                self.assertEqual(out.placements, tuple(out_placements))
+                self.assertEqual(out.full_tensor(), expected)
+
+        def reversed_rows(t):
+            meta = TensorMeta(t.shape, t.stride(), t.dtype)
+            replicated = DTensorSpec(mesh_2d, (Replicate(),) * 2, tensor_meta=meta)
+            shard_order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+            spec = DTensorSpec(
+                mesh_2d, (Shard(0),) * 2, tensor_meta=meta, shard_order=shard_order
+            )
+            local = redistribute_local_tensor(t, replicated, spec)
+            return DTensor(local, spec, requires_grad=False)
+
+        with self.subTest("out placements are part of the cache key"):
+            dt = distribute_tensor(x, mesh, [Shard(0)])
+            for out_placements in ([Replicate()], [Shard(0)]):
+                out = distribute_tensor(torch.zeros(8 * n), mesh, out_placements)
+                aten.view_copy.out(dt, [-1], out=out)
+                self.assertEqual(out.placements, tuple(out_placements))
+                self.assertEqual(out.full_tensor(), x.view(-1))
+        with self.subTest("an out that needs resizing"):
+            out = distribute_tensor(torch.zeros(8 * n), mesh, [Replicate()])
+            with self.assertRaisesRegex(RuntimeError, "does not resize out="):
+                aten.view_copy.out(dt, [4 * n, 2], out=out)
+        with self.subTest("n + 1 rows flatten into chunks other than out's"):
+            dt = distribute_tensor(torch.randn(n + 1, 2), mesh, [Shard(0)])
+            out = distribute_tensor(torch.zeros(2 * n + 2), mesh, [Shard(0)])
+            with self.assertRaisesRegex(RuntimeError, "no input placements give each"):
+                aten.view_copy.out(dt, [-1], out=out)
+        with self.subTest("input rows split over mesh dim 1, then mesh dim 0"):
+            out = distribute_tensor(torch.zeros(8 * n), mesh_2d, [Shard(0)] * 2)
+            with self.assertRaisesRegex(RuntimeError, "no input placements give each"):
+                aten.view_copy.out(reversed_rows(x), [-1], out=out)
+        with self.subTest("out rows split over mesh dim 1, then mesh dim 0"):
+            dt = distribute_tensor(x, mesh_2d, [Shard(0)] * 2)
+            out = reversed_rows(torch.zeros(8 * n))
+            with self.assertRaisesRegex(RuntimeError, "no input placements give each"):
+                aten.view_copy.out(dt, [-1], out=out)
+        with self.subTest("an empty result needs only out's local shape"):
+            out = distribute_tensor(torch.empty(n, 0), mesh_2d, [Shard(0)] * 2)
+            dt = reversed_rows(torch.empty(n, 0))
+            self.assertIs(aten.expand_copy.out(dt, [-1, 0], out=out), out)
+            self.assertEqual(out.to_local().shape, (1, 0))
+        strided = (_StridedShard(0, split_factor=2), Shard(0))
+
+        def encoded(t):
+            replicated = distribute_tensor(t, mesh_2d, [Replicate()] * 2)
+            return replicated.redistribute(mesh_2d, strided)
+
+        with self.subTest("6 elements in an encoded _StridedShard layout"):
+            for size in ([-1], [6]):
+                dt, out = encoded(torch.arange(6.0)), encoded(torch.zeros(6))
+                self.assertIs(aten.view_copy.out(dt, size, out=out), out)
+                self.assertEqual(out.placements, strided)
+                self.assertEqual(out.full_tensor(), torch.arange(6.0))
+        with self.subTest("7 elements, where the encoded layout is ambiguous"):
+            plain = distribute_tensor(torch.arange(7.0), mesh_2d, [Shard(0)] * 2)
+            for src in (encoded(torch.arange(7.0)), plain):
+                out = encoded(torch.zeros(7))
+                self.assertIs(aten.view_copy.out(src, [-1], out=out), out)
+                self.assertEqual(out.full_tensor(), torch.arange(7.0))
+                with self.assertRaisesRegex(RuntimeError, "is invalid for input"):
+                    aten.view_copy.out(src, [7], out=encoded(torch.zeros(7)))
+        x7 = torch.arange(21.0).reshape(7, 3)
+        x4d = torch.arange(168.0).reshape(2, 3, 7, 4)
+        mesh_3d = init_device_mesh(self.device_type, (n // 2, 2, 1))
+        unit = (*strided, Shard(1))
+
+        def strided_on(dim):
+            return (_StridedShard(dim, split_factor=2), Shard(dim))
+
+        for case_mesh, src_placements, out_placements, src, op, args in (
+            (mesh_3d, unit, unit, x7, aten.view_copy.out, ([-1, 3],)),
+            (mesh_3d, unit, unit, x7, aten.expand_copy.out, ([-1, 3],)),
+            (mesh_3d, unit, unit, x7, aten.narrow_copy.out, (1, 0, 3)),
+            (mesh_2d, strided, strided, x7, aten.view_copy.out, ([-1, 1, 3],)),
+            (mesh_2d, strided, strided, x7[:, :1], aten.expand_copy.out, ([-1, 4],)),
+            (mesh_2d, strided, strided, x7, aten.narrow_copy.out, (1, 1, 2)),
+            (
+                mesh_2d,
+                strided_on(2),
+                strided_on(1),
+                x4d,
+                aten.view_copy.out,
+                ([6, -1, 4],),
+            ),
+            (
+                mesh_2d,
+                strided_on(1),
+                strided_on(2),
+                x4d.reshape(6, 7, 4),
+                aten.view_copy.out,
+                ([2, 3, -1, 4],),
+            ),
+            (mesh_2d, strided, strided_on(1), x7, aten.expand_copy.out, ([2, -1, 3],)),
+        ):
+            with self.subTest(
+                "an ambiguous encoded layout keeps the decomposition's plan",
+                op=op,
+                placements=src_placements,
+                args=args,
+            ):
+
+                def make(t, placements):
+                    replicated = (Replicate(),) * case_mesh.ndim
+                    return distribute_tensor(
+                        t.contiguous(), case_mesh, replicated
+                    ).redistribute(case_mesh, placements)
+
+                expected = op.overloadpacket.default(src, *args)
+                dt = make(src, src_placements)
+                out = make(torch.zeros_like(expected), out_placements)
+                with CommDebugMode() as comm_mode:
+                    self.assertIs(op(dt, *args, out=out), out)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.full_tensor(), expected)
+        with self.subTest("a physical out that the input's flag would make ambiguous"):
+            x73 = torch.arange(21.0).reshape(7, 3)
+            meta = TensorMeta(x73.shape, x73.stride(), x73.dtype)
+            replicated = DTensorSpec(mesh_2d, (Replicate(),) * 2, meta)
+            physical = DTensorSpec(
+                mesh_2d, strided, meta, use_strided_shard_as_shard_order=False
+            )
+            out = DTensor(
+                redistribute_local_tensor(torch.zeros_like(x73), replicated, physical),
+                physical,
+                requires_grad=False,
+            )
+            with self.assertRaisesRegex(RuntimeError, "encode a shard order"):
+                aten.view_copy.out(encoded(x73), [7, 3], out=out)
+        with self.subTest("an empty out in an encoded layout keeps its local shapes"):
+            dt, out = encoded(torch.empty(6, 0)), encoded(torch.empty(6, 0))
+            local_shape = out.to_local().shape
+            self.assertIs(aten.view_copy.out(dt, [6, 0], out=out), out)
+            self.assertEqual(out.to_local().shape, local_shape)
+        with self.subTest("a symbolic width keeps the decomposition's plan and args"):
+            shape_env = ShapeEnv()
+            source = LocalSource("width")
+            width = shape_env.create_symintnode(
+                shape_env.create_symbol(4, source), hint=4, source=source
+            )
+            meta = TensorMeta(torch.Size((2 * n, width)), (width, 1), x.dtype)
+            dt = reversed_rows(x)
+            dt = DTensor(
+                dt.to_local(),
+                DTensorSpec(
+                    mesh_2d, dt.placements, meta, shard_order=dt._spec.shard_order
+                ),
+                requires_grad=False,
+            )
+            out = distribute_tensor(torch.zeros_like(x), mesh_2d, [Shard(0)] * 2)
+            out = DTensor(
+                out.to_local(),
+                DTensorSpec(mesh_2d, out.placements, meta),
+                requires_grad=False,
+            )
+            with enable_python_dispatcher():
+                with self.assertRaisesRegex(RuntimeError, "is invalid for input"):
+                    aten.view_copy.out(dt, [2 * n, width], out=out)
+        for op, args, expected, placement in (
+            (aten.narrow_copy.out, (1, 1, 3), x[:, 1:], Replicate()),
+            (aten.narrow_copy.out, (1, 1, 3), x[:, 1:], Shard(0)),
+            (aten.view_copy.out, ([n, 8],), x.reshape(n, 8), Replicate()),
+            (aten.expand_copy.out, ([2 * n, 4],), x, Replicate()),
+        ):
+            with self.subTest("an input of symbolic width", op=op, placement=placement):
+                shape_env = ShapeEnv()
+                source = LocalSource("width")
+                width = shape_env.create_symintnode(
+                    shape_env.create_symbol(4, source), hint=4, source=source
+                )
+                meta = TensorMeta(torch.Size((2 * n, width)), (width, 1), x.dtype)
+                local = distribute_tensor(x, mesh, [placement]).to_local()
+                dt = DTensor(
+                    local, DTensorSpec(mesh, (placement,), meta), requires_grad=False
+                )
+                out = distribute_tensor(torch.zeros_like(expected), mesh, [placement])
+                with enable_python_dispatcher():
+                    self.assertIs(op(dt, *args, out=out), out)
+                self.assertEqual(out.full_tensor(), expected)
+        with self.subTest("an out on another mesh, the same ranks reversed"):
+            other_mesh = DeviceMesh(self.device_type, list(reversed(range(n))))
+            dt = distribute_tensor(col, mesh, [Shard(0)])
+            out = distribute_tensor(torch.zeros(n, 3), other_mesh, [Shard(0)])
+            with self.assertRaisesRegex(RuntimeError, "cross-mesh operation"):
+                aten.expand_copy.out(dt, [n, 3], out=out)
 
     def test_dtensor_view_op_uneven(self):
         """

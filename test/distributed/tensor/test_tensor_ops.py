@@ -18,6 +18,7 @@ from torch.distributed.tensor import (
 from torch.distributed.tensor._dtensor_spec import TensorMeta
 from torch.distributed.tensor._sharding_prop import ShardingPropagator
 from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -1452,6 +1453,88 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
 
         result5 = sharded_dtensor[:2, :]  # full slice on dim 0
         self.assertEqual(result5.full_tensor(), global_tensor[:2, :])
+
+    def test_narrow_copy_of_whole_sharded_dim(self):
+        """narrow_copy over a whole sharded dim copies each rank's local shard without comms."""
+        aten = torch.ops.aten
+        mesh = self.build_device_mesh()
+        mesh_2d = init_device_mesh(self.device_type, (2, 2))
+        cases = [
+            (mesh, (8, 3), [Shard(0)], (0, 0, 8)),
+            (mesh, (5, 3), [Shard(0)], (0, -5, 5)),
+            (mesh, (3, 6), [Shard(1)], (-1, 0, 6)),
+            (mesh_2d, (6, 4), [Shard(0), Shard(0)], (0, 0, 6)),
+            (mesh_2d, (6, 4), [Shard(1), Shard(0)], (0, 0, 6)),
+        ]
+        for case_mesh, shape, placements, args in cases:
+            with self.subTest(shape=shape, placements=placements, args=args):
+                x = torch.randn(shape)
+                dt = distribute_tensor(x, case_mesh, placements)
+                with CommDebugMode() as comm_mode:
+                    result = aten.narrow_copy.default(dt, *args)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(result.placements, dt.placements)
+                self.assertEqual(result.full_tensor(), x)
+
+        with self.subTest("a physically strided length-7 shard"):
+            x = torch.arange(7.0)
+            strided = (_StridedShard(0, split_factor=2), Shard(0))
+            dt = distribute_tensor(x, mesh_2d, strided, src_data_rank=None)
+            with CommDebugMode() as comm_mode:
+                result = aten.narrow_copy.default(dt, 0, 0, 7)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(result.placements, strided)
+            self.assertEqual(result.to_local(), dt.to_local())
+            self.assertEqual(result.full_tensor(), x)
+
+        x = torch.randn(8, 3)
+        dt = distribute_tensor(x, mesh, [Shard(0)])
+        result = aten.narrow_copy.default(dt, 0, 2, 4)
+        self.assertEqual(result.full_tensor(), x.narrow_copy(0, 2, 4))
+
+    def test_narrow_copy_out_of_whole_sharded_dim(self):
+        """narrow_copy.out over a whole sharded dim writes each rank's part of out, keys the
+        cache on out's placements, and stages the copy for an out overlapping the input.
+        """
+        if self.device_type != "cpu":
+            self.skipTest("narrow_copy.out has a CPU kernel only")
+        aten = torch.ops.aten
+        mesh = self.build_device_mesh()
+        x = torch.randn(5, 3)
+        dt = distribute_tensor(x, mesh, [Shard(0)])
+        for out_placements, comms in (([Shard(0)], 0), ([Replicate()], 1)) * 2:
+            with self.subTest(out_placements=out_placements):
+                out = distribute_tensor(torch.zeros(5, 3), mesh, out_placements)
+                with CommDebugMode() as comm_mode:
+                    self.assertIs(aten.narrow_copy.out(dt, 0, 0, 5, out=out), out)
+                self.assertEqual(comm_mode.get_total_counts(), comms)
+                self.assertEqual(out.placements, tuple(out_placements))
+                self.assertEqual(out.full_tensor(), x)
+
+        out = distribute_tensor(torch.zeros(1, 15), mesh, [Shard(0)])
+        with self.assertRaisesRegex(RuntimeError, "does not resize out="):
+            aten.narrow_copy.out(dt, 0, 0, 5, out=out)
+
+        x = torch.arange(32.0).reshape(4, 8)
+        local = distribute_tensor(x, mesh, [Shard(1)]).to_local()
+        storage = torch.zeros(local.numel() + local.shape[1])
+        storage[: local.numel()] = local.flatten()
+        dt = DTensor.from_local(
+            storage[: local.numel()].view(local.shape),
+            mesh,
+            [Shard(1)],
+            shape=x.shape,
+            stride=x.stride(),
+        )
+        out = DTensor.from_local(
+            storage[local.shape[1] :].view(local.shape),
+            mesh,
+            [Shard(1)],
+            shape=x.shape,
+            stride=x.stride(),
+        )
+        aten.narrow_copy.out(dt, 1, 0, 8, out=out)
+        self.assertEqual(out.full_tensor(), x)
 
     def test_split_on_partial(self):
         self.run_subtests(

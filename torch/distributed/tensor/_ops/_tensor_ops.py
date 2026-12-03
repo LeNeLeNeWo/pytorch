@@ -7,6 +7,7 @@ import torch
 from torch._ops import OpOverload
 from torch._prims_common import IntLike
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor._api import DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor._op_schema import (
     ArgsType,
@@ -27,7 +28,16 @@ from torch.distributed.tensor._ops.utils import (
     generate_redistribute_costs,
     normalize_dim,
     register_op_strategy,
+    register_out_variant_strategy,
     shift_shard_dims_after_insert,
+)
+from torch.distributed.tensor._utils import (
+    _has_ambiguous_layout,
+    _has_symbolic_layout,
+    _local_index_runs,
+    _local_shape_at,
+    _merge_runs,
+    _select_from_runs,
 )
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
@@ -406,6 +416,94 @@ def slice_single_dim_strategy(
     for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
         strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
+
+
+def _narrow_copy_args(schema: OpSchema, ndim: int) -> tuple[int, int, int]:
+    """narrow_copy's dim, start and length, with dim normalized."""
+    dim, start, length = schema.args_schema[1:4]
+    return normalize_dim(cast(int, dim), ndim), cast(int, start), cast(int, length)
+
+
+def _narrows_whole_sharded_dim(
+    spec: DTensorSpec, dim: int, start: int, length: int
+) -> bool:
+    """Whether narrow_copy keeps every index of ``dim``, which ``spec`` shards."""
+    size = spec.shape[dim]
+    return (
+        any(_is_shard_like(p) and p.dim == dim for p in spec.placements)
+        and statically_known_true(length == size)
+        and (statically_known_true(start == 0) or statically_known_true(start == -size))
+    )
+
+
+def _adjust_narrow_copy_args(
+    input_specs: list[DTensorSpec], schema: OpSchema
+) -> OpSchema:
+    """Make a narrow_copy over a whole sharded dim copy each whole local shard, which is
+    how its decomposition through slice shards it. The out= overload runs as
+    slice_copy.out, which copies through a new tensor, so that an out overlapping the
+    input gets the right values. Symbolic or ambiguous layouts keep their args.
+    """
+    input_spec = input_specs[0]
+    dim, start, length = _narrow_copy_args(schema, input_spec.ndim)
+    if (
+        not input_spec.mesh._is_current_rank_part_of_mesh()
+        or _has_symbolic_layout(input_spec, dims=(dim,))
+        or _has_ambiguous_layout(input_spec, dims=(dim,))
+        or not _narrows_whole_sharded_dim(input_spec, dim, start, length)
+    ):
+        return schema
+    local_length = _local_shape_at(input_spec)[dim]
+    if schema.op is aten.narrow_copy.out:
+        args = (schema.args_schema[0], dim, 0, local_length, 1)
+        return OpSchema(aten.slice_copy.Tensor_out, args, schema.kwargs_schema)
+    args = (schema.args_schema[0], dim, 0, local_length)
+    return OpSchema(schema.op, args, schema.kwargs_schema)
+
+
+def _narrow_copy_writes_out(
+    op_schema: OpSchema,
+    coordinate: Sequence[int],
+    input_spec: DTensorSpec,
+    out_spec: DTensorSpec,
+) -> bool:
+    """Whether the local narrow_copy of the local input gives out's local tensor (for an
+    empty out, its local shape).
+    """
+    dim, start, length = _narrow_copy_args(op_schema, input_spec.ndim)
+    input_runs = _local_index_runs(input_spec, coordinate)
+    out_runs = _local_index_runs(out_spec, coordinate)
+    start = start + input_spec.shape[dim] if start < 0 else start
+    local_start, local_length = start, length
+    if _narrows_whole_sharded_dim(input_spec, dim, start, length):
+        local_start, local_length = 0, sum(n for _, n in input_runs[dim])
+    held = _select_from_runs(
+        list(input_runs[dim]), local_start, local_start + local_length
+    )
+    if sum(n for _, n in held) != local_length:
+        return False
+    narrowed = _merge_runs([(s - start, n) for s, n in held])
+    result_runs = [*input_runs[:dim], narrowed, *input_runs[dim + 1 :]]
+    if any(not runs for runs in out_runs):
+        return [sum(n for _, n in runs) for runs in result_runs] == [
+            sum(n for _, n in runs) for runs in out_runs
+        ]
+    return result_runs == out_runs
+
+
+def _local_narrow_copy_out_args(schema: OpSchema) -> OpSchema:
+    input_spec = cast(DTensorSpec, schema.args_schema[0])
+    return _adjust_narrow_copy_args([input_spec], schema)
+
+
+DTensor._op_dispatcher.sharding_propagator.op_to_scalar_shape_adjuster[
+    aten.narrow_copy.default
+] = _adjust_narrow_copy_args
+
+
+register_out_variant_strategy(
+    aten.narrow_copy.out, _narrow_copy_writes_out, _local_narrow_copy_out_args
+)
 
 
 @register_single_dim_strategy(

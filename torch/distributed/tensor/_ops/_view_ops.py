@@ -27,6 +27,12 @@ from torch.distributed.tensor._ops.utils import (
     normalize_dims,
     prod,
     register_op_strategy,
+    register_out_variant_strategy,
+)
+from torch.distributed.tensor._utils import (
+    _hold_same_flat_indices,
+    _local_index_runs,
+    _local_shape_at,
 )
 from torch.distributed.tensor.placement_types import (
     _defer_symbolic_equality_assert,
@@ -1708,6 +1714,61 @@ register_op_strategy_map(
 )
 register_op_strategy_map(
     aten.transpose.int, torch.transpose, schema_info=RuntimeSchemaInfo(1)
+)
+
+
+def _view_copy_writes_out(
+    op_schema: OpSchema,
+    coordinate: Sequence[int],
+    input_spec: DTensorSpec,
+    out_spec: DTensorSpec,
+) -> bool | None:
+    """Whether viewing the local input as out's local shape gives out's local tensor;
+    None if the check is undecided above its run limit.
+    """
+    return _hold_same_flat_indices(input_spec, out_spec, coordinate)
+
+
+def _expand_copy_writes_out(
+    op_schema: OpSchema,
+    coordinate: Sequence[int],
+    input_spec: DTensorSpec,
+    out_spec: DTensorSpec,
+) -> bool:
+    """Whether expanding the local input to out's local shape gives out's local tensor:
+    kept dims, paired from the right, hold the same indices on both sides and broadcast
+    dims the input's only index. An empty out only needs the local expand to succeed.
+    """
+    input_runs = _local_index_runs(input_spec, coordinate)
+    out_runs = _local_index_runs(out_spec, coordinate)
+    out_shape = tuple(sum(length for _, length in runs) for runs in out_runs)
+    lead = out_spec.ndim - input_spec.ndim
+    if 0 in out_shape:
+        return all(
+            sum(length for _, length in runs) in (1, size)
+            for runs, size in zip(input_runs, out_shape[lead:])
+        )
+    for dim, size in enumerate(input_spec.shape):
+        if size == 1 and out_spec.shape[lead + dim] != 1:
+            if input_runs[dim] != [(0, 1)]:
+                return False
+        elif input_runs[dim] != out_runs[lead + dim]:
+            return False
+    return True
+
+
+def _local_out_size_args(schema: OpSchema) -> OpSchema:
+    """Give a local view_copy.out or expand_copy.out out's local shape as its size."""
+    out_spec = cast(DTensorSpec, schema.kwargs_schema["out"])
+    args = (schema.args_schema[0], _local_shape_at(out_spec), *schema.args_schema[2:])
+    return OpSchema(schema.op, args, schema.kwargs_schema)
+
+
+register_out_variant_strategy(
+    aten.view_copy.out, _view_copy_writes_out, _local_out_size_args
+)
+register_out_variant_strategy(
+    aten.expand_copy.out, _expand_copy_writes_out, _local_out_size_args
 )
 
 

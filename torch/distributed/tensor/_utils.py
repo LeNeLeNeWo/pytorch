@@ -1,9 +1,11 @@
+import bisect
+import functools
 import itertools
 import logging
 import math
 import threading
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.distributed._functional_collectives as funcol
@@ -14,7 +16,10 @@ from torch.distributed import RankType
 from torch.distributed._local_tensor import maybe_run_for_local_tensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor._collective_utils import redistribute_cost
-from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor._dtensor_spec import (
+    _StridedShardNotDecodableError,
+    DTensorSpec,
+)
 from torch.distributed.tensor._op_schema import OpSchema
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
@@ -519,6 +524,299 @@ def _select_from_runs(
 
 def _clamp(x: IntLikeType, lo: IntLikeType, hi: IntLikeType) -> IntLikeType:
     return torch.sym_min(torch.sym_max(x, lo), hi)
+
+
+_Run = tuple[IntLikeType, IntLikeType]
+
+
+def _merge_runs(runs: Sequence[_Run]) -> list[_Run]:
+    """``runs`` of indices without empty runs, and with adjacent runs merged."""
+    merged: list[_Run] = []
+    for start, length in runs:
+        if length == 0:
+            continue
+        if merged and sum(merged[-1]) == start:
+            merged[-1] = (merged[-1][0], merged[-1][1] + length)
+        else:
+            merged.append((start, length))
+    return merged
+
+
+def _shard_steps(spec: DTensorSpec) -> list[tuple[int, Placement]]:
+    """The shards of ``spec`` as ``(mesh_dim, placement)`` in the order they apply: its
+    shard order, or the placements left to right if they encode one, as local shapes
+    read them.
+    """
+    if spec.use_strided_shard_as_shard_order or spec.shard_order is None:
+        return [(m, p) for m, p in enumerate(spec.placements) if _is_shard_like(p)]
+    return [(m, spec.placements[m]) for e in spec.shard_order for m in e.mesh_dims]
+
+
+def _concrete_shard_runs(
+    runs: list[tuple[int, int]],
+    mesh_dim_size: int,
+    rank: int,
+    placement: Shard | _StridedShard,
+) -> list[tuple[int, int]]:
+    """:func:`_shard_runs` for concrete sizes, bisecting into ``runs`` for each piece the
+    placement selects. Returns maximal runs.
+    """
+    positions = list(itertools.accumulate((length for _, length in runs), initial=0))
+    split_factor = (
+        placement._split_factor_int() if isinstance(placement, _StridedShard) else 1
+    )
+    selected: list[tuple[int, int]] = []
+    for group in range(split_factor):
+        group_size, group_start = Shard.local_shard_size_and_offset(
+            positions[-1], split_factor, group
+        )
+        piece_size, piece_start = Shard.local_shard_size_and_offset(
+            group_size, mesh_dim_size, rank
+        )
+        start = group_start + piece_start
+        stop = start + piece_size
+        index = bisect.bisect_right(positions, start) - 1
+        while index < len(runs) and positions[index] < stop:
+            run_start, length = runs[index]
+            first = max(start - positions[index], 0)
+            selected.append(
+                (run_start + first, min(stop - positions[index], length) - first)
+            )
+            index += 1
+    return cast(list[tuple[int, int]], _merge_runs(selected))
+
+
+def _local_index_runs(
+    spec: DTensorSpec, coordinate: Sequence[int]
+) -> list[list[tuple[int, int]]]:
+    """Per tensor dim, the global indices the local tensor of ``spec`` holds at mesh
+    ``coordinate``, in local order, as maximal ``(start, length)`` runs. Sizes and split
+    factors must be concrete.
+    """
+    runs: list[list[tuple[int, int]]] = [[(0, size)] for size in spec.shape]
+    for mesh_dim, placement in _shard_steps(spec):
+        shard = cast(Shard | _StridedShard, placement)
+        runs[shard.dim] = _concrete_shard_runs(
+            runs[shard.dim], spec.mesh.size(mesh_dim), coordinate[mesh_dim], shard
+        )
+    return [cast(list[tuple[int, int]], _merge_runs(r)) for r in runs]
+
+
+def _has_symbolic_layout(spec: DTensorSpec, dims: Sequence[int] | None = None) -> bool:
+    """Whether a size of ``spec`` along ``dims`` (by default every dim) or a
+    ``_StridedShard`` split factor of ``spec`` is symbolic."""
+    dims = range(spec.ndim) if dims is None else dims
+    return not all(isinstance(spec.shape[d], int) for d in dims) or not all(
+        isinstance(p.split_factor, int)
+        for p in spec.placements
+        if isinstance(p, _StridedShard)
+    )
+
+
+def _has_ambiguous_layout(spec: DTensorSpec, dims: Sequence[int] | None = None) -> bool:
+    """Whether some rank holds other elements along ``dims`` (by default every dim) under
+    the decoded reading of the encoded ``_StridedShard`` order of ``spec`` (as
+    redistribution reads it) than left to right (as local shapes read it); for an empty
+    tensor, whether its local shape differs. Symbolic sizes count as ambiguous.
+    """
+    dims = tuple(range(spec.ndim)) if dims is None else tuple(dims)
+    strided_dims = {
+        p.dim
+        for mesh_dim, p in enumerate(spec.placements)
+        if isinstance(p, _StridedShard) and spec.mesh.size(mesh_dim) > 1
+    }
+    if not spec.use_strided_shard_as_shard_order or not strided_dims & set(dims):
+        return False
+    if _has_symbolic_layout(spec):
+        return True
+    num_shards = dict.fromkeys(dims, 1)
+    for mesh_dim, p in enumerate(spec.placements):
+        if _is_shard_like(p) and p.dim in num_shards:
+            num_shards[p.dim] *= spec.mesh.size(mesh_dim)
+    if all(spec.shape[d] % n == 0 for d, n in num_shards.items()):
+        return False
+    if any(not isinstance(stride, int) for stride in spec.stride):
+        return _encoded_readings_differ.__wrapped__(spec, dims)
+    return _encoded_readings_differ(spec, dims)
+
+
+def _decoded_reading(spec: DTensorSpec) -> DTensorSpec | None:
+    """``spec`` with its encoded shard order decoded, as redistribution reads it; None
+    if the ``_StridedShard`` placements don't decode."""
+    try:
+        placements, shard_order = DTensorSpec._normalize_placements_into_shard_order(
+            spec.placements, spec.mesh
+        )
+    except _StridedShardNotDecodableError:
+        return None
+    return DTensorSpec(
+        spec.mesh, placements, tensor_meta=spec.tensor_meta, shard_order=shard_order
+    )
+
+
+def _readings(spec: DTensorSpec) -> list[DTensorSpec]:
+    """The layouts ``spec`` may describe: itself, and its decoded reading if that gives
+    some rank other elements (see :func:`_has_ambiguous_layout`)."""
+    decoded = _decoded_reading(spec) if _has_ambiguous_layout(spec) else None
+    return [spec] if decoded is None else [spec, decoded]
+
+
+# The cache keeps up to 256 specs, and with them their meshes, alive. That matters
+# little next to the sharding propagation cache, which keeps the specs of every op
+# schema it has seen.
+@functools.lru_cache(maxsize=256)
+def _encoded_readings_differ(spec: DTensorSpec, dims: tuple[int, ...]) -> bool:
+    decoded = _decoded_reading(spec)
+    if decoded is None:
+        return False
+    empty = math.prod(spec.shape) == 0
+    sharding_coordinates = itertools.product(
+        *(
+            range(size if _is_shard_like(p) else 1)
+            for size, p in zip(spec.mesh.shape, spec.placements)
+        )
+    )
+    for coordinate in sharding_coordinates:
+        raw = _local_index_runs(spec, coordinate)
+        dec = _local_index_runs(decoded, coordinate)
+        for d in dims:
+            if empty:
+                if sum(n for _, n in raw[d]) != sum(n for _, n in dec[d]):
+                    return True
+            elif raw[d] != dec[d]:
+                return True
+    return False
+
+
+def _local_shape_at(
+    spec: DTensorSpec, coordinate: Sequence[int] | None = None
+) -> tuple[int, ...]:
+    """The local shape of ``spec`` at mesh ``coordinate`` (by default the current rank's),
+    with the shards applied in :func:`_shard_steps` order.
+    """
+    mesh = spec.mesh
+    if coordinate is None and not mesh._is_current_rank_part_of_mesh():
+        return (0,)
+    steps = _shard_steps(spec)
+    lookup = mesh._sym_get_coordinate if coordinate is None else coordinate.__getitem__
+    return _compute_local_shape_and_global_offset(
+        spec.shape,
+        [mesh.size(mesh_dim) for mesh_dim, _ in steps],
+        lambda i: lookup(steps[i][0]),
+        [placement for _, placement in steps],
+        skip_offset=True,
+    )[0]
+
+
+def _flat_index_form(
+    runs_per_dim: Sequence[Sequence[_Run]], global_shape: Sequence[IntLikeType]
+) -> tuple[IntLikeType, tuple[tuple[tuple[_Run, ...], IntLikeType], ...]] | None:
+    """A canonical form of the row-major flat indices, in local order, that one list of
+    runs per dim selects from a tensor of ``global_shape``; None if it selects nothing.
+    Equal forms select the same indices in the same order.
+    """
+    strides = [math.prod(global_shape[d + 1 :]) for d in range(len(global_shape))]
+    levels = [(_merge_runs(r), s) for r, s in zip(runs_per_dim, strides)]
+    if any(not runs for runs, _ in levels):
+        return None
+    base: IntLikeType = 0
+    while True:
+        factored: list[tuple[list[_Run], IntLikeType]] = []
+        for runs, stride in levels:
+            starts = [start for start, _ in runs]
+            steps = {b - a for a, b in itertools.pairwise(starts)}
+            if len(runs) == 1 and runs[0][1] == 1:
+                base += runs[0][0] * stride
+            elif len(steps) == 1 and len({length for _, length in runs}) == 1:
+                factored.append(([(0, len(runs))], steps.pop() * stride))
+                factored.append(([(starts[0], runs[0][1])], stride))
+            else:
+                factored.append((runs, stride))
+        merged: list[tuple[list[_Run], IntLikeType]] = []
+        for runs, stride in factored:
+            if merged and len(runs) == 1 and runs[0][1] * stride == merged[-1][1]:
+                inner_start, inner_length = runs[0]
+                runs = _merge_runs(
+                    [
+                        (start * inner_length + inner_start, length * inner_length)
+                        for start, length in merged.pop()[0]
+                    ]
+                )
+            merged.append((runs, stride))
+        if merged == levels:
+            break
+        levels = merged
+    base += sum(runs[0][0] * stride for runs, stride in levels)
+    return base, tuple(
+        (tuple((start - runs[0][0], length) for start, length in runs), stride)
+        for runs, stride in levels
+    )
+
+
+def _flat_index_runs(
+    runs_per_dim: Sequence[Sequence[_Run]],
+    global_shape: Sequence[IntLikeType],
+    limit: int,
+) -> list[_Run] | None:
+    """The flat indices that ``runs_per_dim`` selects, in local order, as maximal runs;
+    None if there are more than ``limit`` of them.
+    """
+    strides = [math.prod(global_shape[d + 1 :]) for d in range(len(global_shape))]
+    runs_per_dim = [_merge_runs(r) for r in runs_per_dim]
+    inner = len(global_shape)
+    while inner > 0 and runs_per_dim[inner - 1] == [(0, global_shape[inner - 1])]:
+        inner -= 1
+    if inner == 0:
+        return _merge_runs([(0, math.prod(global_shape))])
+    last = [
+        (start * strides[inner - 1], length * strides[inner - 1])
+        for start, length in runs_per_dim[inner - 1]
+    ]
+    outer = runs_per_dim[: inner - 1]
+    if math.prod(sum(n for _, n in r) for r in outer) * len(last) > limit:
+        return None
+    flat: list[_Run] = []
+    indices = [[i for s, n in runs for i in range(s, s + n)] for runs in outer]
+    for index in itertools.product(*indices):
+        offset = sum(i * strides[d] for d, i in enumerate(index))
+        flat.extend((offset + start, length) for start, length in last)
+    return _merge_runs(flat)
+
+
+def _hold_same_flat_indices(
+    input_spec: DTensorSpec,
+    out_spec: DTensorSpec,
+    coordinate: Sequence[int],
+    limit: int = 1 << 16,
+) -> bool | None:
+    """Whether the local tensors of both specs at mesh ``coordinate`` hold the same flat
+    indices of their global tensors in the same order, as a view needs. Above ``limit``
+    runs, only the element count and first and last flat index are compared, and None
+    means they match.
+    """
+    input_runs = _local_index_runs(input_spec, coordinate)
+    out_runs = _local_index_runs(out_spec, coordinate)
+    if _flat_index_form(input_runs, input_spec.shape) == _flat_index_form(
+        out_runs, out_spec.shape
+    ):
+        return True
+    input_flat = _flat_index_runs(input_runs, input_spec.shape, limit)
+    out_flat = _flat_index_runs(out_runs, out_spec.shape, limit)
+    if input_flat is not None and out_flat is not None:
+        return input_flat == out_flat
+
+    def summary(runs: list[list[tuple[int, int]]], shape: Sequence[int]) -> tuple:
+        numel = math.prod(sum(n for _, n in r) for r in runs)
+        if numel == 0:
+            return (0,)
+        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
+        first = sum(r[0][0] * s for r, s in zip(runs, strides))
+        last = sum((r[-1][0] + r[-1][1] - 1) * s for r, s in zip(runs, strides))
+        return numel, first, last
+
+    if summary(input_runs, input_spec.shape) != summary(out_runs, out_spec.shape):
+        return False
+    return None
 
 
 compute_global_tensor_info = torch._C._DTensor_compute_global_tensor_info

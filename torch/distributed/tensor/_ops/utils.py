@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 # Copyright (c) Meta Platforms, Inc. and affiliates
+import copy
 import functools
 import itertools
 import operator
@@ -19,6 +20,13 @@ from torch.distributed.tensor._op_schema import (
     PlacementList,
     RuntimeSchemaInfo,
     StrategyType,
+)
+from torch.distributed.tensor._utils import (
+    _has_ambiguous_layout,
+    _has_symbolic_layout,
+    _local_index_runs,
+    _readings,
+    _shard_steps,
 )
 from torch.distributed.tensor.device_mesh import DeviceMesh
 from torch.distributed.tensor.placement_types import (
@@ -104,6 +112,267 @@ def register_op_strategy(
         op,
         schema_info,
         arg_names_that_require_specializing_cache_strategy,
+    )
+
+
+def _shard_coordinates(*specs: DTensorSpec) -> Iterable[list[int]]:
+    """The mesh coordinates that differ along the mesh dims some of ``specs`` shard."""
+    mesh = specs[0].mesh
+    shard_dims = [
+        mesh_dim
+        for mesh_dim in range(mesh.ndim)
+        if any(_is_shard_like(spec.placements[mesh_dim]) for spec in specs)
+    ]
+    for values in itertools.product(*(range(mesh.size(d)) for d in shard_dims)):
+        coordinate = [0] * mesh.ndim
+        for mesh_dim, value in zip(shard_dims, values):
+            coordinate[mesh_dim] = value
+        yield coordinate
+
+
+def _with_strided_flag(spec: DTensorSpec, flag: bool | None) -> DTensorSpec:
+    """``spec`` with ``use_strided_shard_as_shard_order=flag`` if it has a _StridedShard."""
+    if (
+        flag is None
+        or spec.use_strided_shard_as_shard_order == flag
+        or not any(isinstance(p, _StridedShard) for p in spec.placements)
+    ):
+        return spec
+    return DTensorSpec(
+        spec.mesh,
+        spec.placements,
+        tensor_meta=spec.tensor_meta,
+        use_strided_shard_as_shard_order=flag,
+    )
+
+
+_WritesOut = Callable[[OpSchema, Sequence[int], DTensorSpec, DTensorSpec], bool | None]
+
+
+def _plan_status_for(
+    writes_out: _WritesOut,
+    op_schema: OpSchema,
+    input_spec: DTensorSpec,
+    out_spec: DTensorSpec,
+) -> bool | None:
+    """:func:`_out_plan_status` for one reading of each spec (see :func:`_readings`)."""
+    if (
+        input_spec.shape == out_spec.shape
+        and input_spec.placements == out_spec.placements
+        and _shard_steps(input_spec) == _shard_steps(out_spec)
+    ):
+        return True
+    decided = True
+    for coordinate in _shard_coordinates(input_spec, out_spec):
+        writes = writes_out(op_schema, coordinate, input_spec, out_spec)
+        if writes is False:
+            return False
+        decided = decided and writes is not None
+    if not decided:
+        return None
+    if any(isinstance(p, Shard | _StridedShard) for p in input_spec.placements):
+        return True
+    return all(
+        [sum(n for _, n in runs) for runs in _local_index_runs(out_spec, coordinate)]
+        == list(out_spec.shape)
+        for coordinate in _shard_coordinates(out_spec)
+    )
+
+
+# The cache keeps up to 1,024 specs, and with them their meshes, alive. That matters
+# little next to the sharding propagation cache, which keeps the specs of every op
+# schema it has seen.
+@functools.lru_cache(maxsize=1024)
+def _cached_out_plan_status(
+    writes_out: _WritesOut,
+    out_op: torch._ops.OpOverload,
+    args: tuple[object, ...],
+    input_spec: DTensorSpec,
+    out_spec: DTensorSpec,
+) -> bool | None:
+    op_schema = OpSchema(out_op, (input_spec, *args), {"out": out_spec})
+    readings = list(itertools.product(_readings(input_spec), _readings(out_spec)))
+    if len(readings) == 1:
+        return _plan_status_for(writes_out, op_schema, *readings[0])
+    for input_reading, out_reading in readings:
+        if (
+            _plan_status_for(writes_out, op_schema, input_reading, out_reading)
+            is not False
+        ):
+            return None
+    return False
+
+
+def _out_plan_status(
+    writes_out: _WritesOut,
+    op_schema: OpSchema,
+    input_spec: DTensorSpec,
+    out_spec: DTensorSpec,
+) -> bool | None:
+    """Whether the local out= op on the input laid out as ``input_spec`` writes exactly
+    each rank's part of the out= tensor of ``out_spec``: True if proven, False if not,
+    and None if the plan must keep its args: a size, split factor or op arg is
+    symbolic, the check is undecided above its run limit, or a spec's encoded shard
+    order is ambiguous and some reading of each spec doesn't disprove the plan.
+
+    Sharding propagation calls the scalar shape adjuster only for a sharded input, so
+    with a replicated input out's local shapes must be its global shape. The strategy
+    and the adjuster both call this, so they agree on every plan.
+    """
+    args = tuple(
+        tuple(arg) if isinstance(arg, list) else arg
+        for arg in op_schema.args_schema[1:]
+    )
+    if _has_symbolic_layout(input_spec) or _has_symbolic_layout(out_spec):
+        return None
+    if _is_symbolic(args):
+        return None
+    key = (writes_out, op_schema.op, args, input_spec, out_spec)
+    if _is_symbolic((input_spec.stride, out_spec.stride)):
+        return _cached_out_plan_status.__wrapped__(*key)
+    return _cached_out_plan_status(*key)
+
+
+def _is_symbolic(value: object) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(_is_symbolic(v) for v in value)
+    return isinstance(value, torch.SymInt | torch.SymFloat | torch.SymBool)
+
+
+def register_out_variant_strategy(
+    out_op: torch._ops.OpOverload,
+    writes_out: _WritesOut,
+    adjust_args: Callable[[OpSchema], OpSchema],
+) -> None:
+    """Register a strategy for the out= overload ``out_op`` made of its decomposition's
+    plans, and a scalar shape adjuster that applies ``adjust_args`` (which must give
+    the local call out's local shape) to the plans :func:`_out_plan_status` proves.
+    Undecided plans keep their args. ``out`` is never resized or redistributed.
+    """
+
+    @register_op_strategy(
+        out_op, schema_info=RuntimeSchemaInfo(1, static_kwargkey=["out"])
+    )
+    def out_variant_strategy(op_schema: OpSchema) -> StrategyType:
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        input_strategy = cast(OpStrategy, op_schema.args_schema[0])
+        input_spec = input_strategy.strategies[0].output_spec
+        out_strategy = cast(OpStrategy, op_schema.kwargs_schema["out"])
+        out_spec = out_strategy.strategies[0].output_spec
+        if out_spec.mesh != input_spec.mesh:
+            raise RuntimeError(
+                f"DTensor does not support cross-mesh operation on {out_op}! Got "
+                f"meshes: {input_spec.mesh} for the input, {out_spec.mesh} for out=. "
+                "Please make sure all the arguments have the same DeviceMesh."
+            )
+        spec_schema = OpSchema(
+            out_op,
+            (input_spec, *op_schema.args_schema[1:]),
+            {"out": out_spec},
+            schema_info=op_schema.schema_info,
+        )
+        if _has_symbolic_layout(out_spec):
+            no_strategy = (
+                f"Operator {out_op} does not have a sharding strategy registered."
+            )
+            out_meta = propagator._propagate_tensor_meta(spec_schema)
+            try:
+                decomp_strategy = propagator.decomp_strategy.propagate_strategy(
+                    spec_schema, out_meta
+                )
+            except Exception as e:
+                raise NotImplementedError(no_strategy) from e
+            if decomp_strategy is None:
+                raise NotImplementedError(no_strategy)
+            return decomp_strategy
+        functional_schema = OpSchema(
+            out_op.overloadpacket.default,
+            spec_schema.args_schema,
+            {},
+            schema_info=RuntimeSchemaInfo(1),
+        )
+        result_meta = cast(
+            TensorMeta, propagator._propagate_tensor_meta(functional_schema)
+        )
+        if out_spec.shape != result_meta.shape:
+            raise RuntimeError(
+                f"{out_op}: the out= tensor has shape {tuple(out_spec.shape)}, but the "
+                f"result has shape {tuple(result_meta.shape)}; DTensor does not resize "
+                "out=."
+            )
+        no_plan = (
+            f"{out_op}: no input placements give each rank exactly its part of the "
+            f"out= tensor, {out_spec}."
+        )
+        try:
+            decomp_strategy = propagator.decomp_strategy.propagate_strategy(
+                spec_schema, result_meta
+            )
+        except Exception as e:
+            raise RuntimeError(no_plan) from e
+        out_layout = DTensorSpec(
+            out_spec.mesh,
+            out_spec.placements,
+            tensor_meta=result_meta,
+            shard_order=out_spec.shard_order,
+            use_strided_shard_as_shard_order=out_spec.use_strided_shard_as_shard_order,
+        )
+        if (
+            decomp_strategy is None
+            or out_layout.shallow_copy_with_tensor_meta(result_meta) != out_layout
+        ):
+            raise RuntimeError(no_plan)
+        # _propagate_use_strided_shard_flag gives every _StridedShard spec of the
+        # plans the input's use_strided_shard_as_shard_order, so out's placements and
+        # the plans' input placements must not become ambiguous under that flag.
+        flag = (
+            input_spec.use_strided_shard_as_shard_order
+            if any(isinstance(p, _StridedShard) for p in input_spec.placements)
+            else None
+        )
+        flipped_out = _with_strided_flag(out_layout, flag)
+        if flipped_out is not out_layout and _has_ambiguous_layout(flipped_out):
+            raise RuntimeError(
+                f"{out_op}: the input's _StridedShard placements encode a shard order, "
+                "so DTensor would read those of the out= tensor as one too, which "
+                "gives some rank other elements. Please redistribute out= first."
+            )
+        strategy = OpStrategy([])
+        for op_spec in decomp_strategy.strategies:
+            target = op_spec.input_spec(0)
+            local_input_spec = (
+                input_spec
+                if target.placements == input_spec.placements
+                else _with_strided_flag(target, flag).shallow_copy_with_tensor_meta(
+                    input_spec.tensor_meta
+                )
+            )
+            status = _out_plan_status(
+                writes_out, spec_schema, local_input_spec, out_spec
+            )
+            if status is None:
+                strategy.strategies.append(op_spec)
+            elif status:
+                strategy.strategies.append(
+                    OpSpec(
+                        output_specs=copy.copy(out_layout),
+                        input_specs=(target, copy.copy(out_layout)),
+                        redistribute_cost=op_spec.redistribute_cost,
+                    )
+                )
+        if not strategy.strategies:
+            raise RuntimeError(no_plan)
+        return strategy
+
+    def adjust(input_specs: list[DTensorSpec], schema: OpSchema) -> OpSchema:
+        input_spec = cast(DTensorSpec, schema.args_schema[0])
+        out_spec = cast(DTensorSpec, schema.kwargs_schema["out"])
+        if _out_plan_status(writes_out, schema, input_spec, out_spec):
+            return adjust_args(schema)
+        return schema
+
+    DTensor._op_dispatcher.sharding_propagator.op_to_scalar_shape_adjuster[out_op] = (
+        adjust
     )
 
 
