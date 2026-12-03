@@ -14,6 +14,7 @@ from torch.distributed.tensor._op_schema import (
     OutputSharding,
     OutputSpecType,
 )
+from torch.distributed.tensor._ops._view_ops import _SQUEEZE_COPY_STRATEGIES
 from torch.distributed.tensor._redistribute import redistribute_local_tensor
 from torch.distributed.tensor.parallel.style import ColwiseParallel, ParallelStyle
 from torch.distributed.tensor.placement_types import Placement, Replicate, Shard
@@ -225,11 +226,21 @@ def _mark_sharding(
 
                 # get DTensor specs for inputs and outputs
                 sharding_propagator = DTensor._op_dispatcher.sharding_propagator
+                # DTensor dispatch rewrites squeeze_copy's local args (squeeze only
+                # global singletons) after its built-in strategy runs; this pass does
+                # not, so it keeps the replicated path while that strategy is the rule.
+                # The check is by identity, so a wrapper around it counts as a user rule.
                 if (
                     op_schema.op not in sharding_propagator.op_strategy_funcs
                     and op_schema.op not in sharding_propagator.op_to_rules
                     and op_schema.op
                     not in sharding_propagator.op_single_dim_strategy_funcs
+                ) or (
+                    op_schema.op in _SQUEEZE_COPY_STRATEGIES
+                    and op_schema.op
+                    not in sharding_propagator.op_single_dim_strategy_funcs
+                    and sharding_propagator.op_strategy_funcs.get(op_schema.op)
+                    is _SQUEEZE_COPY_STRATEGIES[op_schema.op]
                 ):
                     # Mark all as replicated
                     output_sharding = _generate_default_output_sharding(

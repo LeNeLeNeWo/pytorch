@@ -8,6 +8,7 @@ from typing import Any, cast, NamedTuple
 import torch
 from torch import Tensor
 from torch._prims_common import DimsType
+from torch.distributed.tensor._api import DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import (
     OpSchema,
@@ -572,8 +573,9 @@ def dim_transpose(ndim: int, dim1: int, dim2: int) -> DimMap:
 
 
 def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
-    # Operates on local shape; sharding_prop rewrites squeeze ops to squeeze.dims
-    # with only globally-singleton dims before this is called.
+    # Operates on the global shape and drops the target dims of size 0 or 1.
+    # After strategy selection, sharding propagation rewrites the call so that
+    # shards squeeze only global singletons, not dims of local size 1.
     from torch.fx.experimental.symbolic_shapes import guard_or_true
 
     ndim = len(shape)
@@ -588,6 +590,34 @@ def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
         for i, s in enumerate(shape)
         if guard_or_true(s > 1) or i not in target_dims
     )
+
+
+def dim_squeeze_copy(shape: Shape, dim: DimsType | None = None) -> DimMap:
+    """Dim map of squeeze_copy: drops the candidate dims proven to have size 1.
+
+    Unlike ``dim_squeeze``, size-0 dims are kept, as eager does. To squeeze only
+    globally-singleton dims, sharding propagation rewrites a squeeze_copy of a
+    shard with a local size-1 dim to ``squeeze_copy.dims`` (see
+    ``ShardingPropagator._adjust_squeeze_to_global_singletons``), which supports
+    at most 64 dims. Above that, the kept candidates map to new dims, so their
+    shards are redistributed instead.
+    """
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    ndim = len(shape)
+    if dim is None:
+        candidates = set(range(ndim))
+    elif isinstance(dim, int):
+        candidates = {normalize_dim(dim, ndim)}
+    else:
+        candidates = set(normalize_dims(dim, ndim))
+    dim_map: list[DimSpec] = []
+    for i, s in enumerate(shape):
+        if i not in candidates:
+            dim_map.append(InputDim(i))
+        elif not guard_or_false(s == 1):
+            dim_map.append(NewDim(s) if ndim > 64 else InputDim(i))
+    return tuple(dim_map)
 
 
 def dim_unsqueeze(ndim: int, dim: int) -> DimMap:
@@ -642,6 +672,7 @@ dim_maps: dict[Callable[..., torch.Tensor], Callable[..., DimMap]] = {
     Tensor.repeat: lambda self, *sizes: dim_repeat(self.ndim, sizes),
     torch.reshape: lambda input, shape: view_groups(input.shape, shape),
     torch.squeeze: lambda input, dim=None: dim_squeeze(input.shape, dim),
+    torch.squeeze_copy: lambda input, dim=None: dim_squeeze_copy(input.shape, dim),
     torch.tile: lambda input, dims: dim_tile(input.ndim, dims),
     torch.transpose: lambda input, dim0, dim1: dim_transpose(input.ndim, dim0, dim1),
     torch.unsqueeze: lambda input, dim: dim_unsqueeze(input.ndim, dim),
@@ -1363,21 +1394,47 @@ class _ViewShardingPropagator:
         return _StridedShard(tgt_shard_dim, split_factor=p.split_factor), new_shapes
 
 
+def _replicate_out_of_order_shards(spec: DTensorSpec) -> tuple[Placement, ...]:
+    """Placements of ``spec`` with the shards outside the default shard order replicated.
+
+    The strategy builds specs with the default shard order, so for a tensor dim
+    sharded in a non-default (not left to right) shard order, the shards applied
+    after its leading increasing run of mesh dims become Replicate.
+    """
+    placements = list(spec.placements)
+    for entry in spec.shard_order or ():
+        mesh_dims = entry.mesh_dims
+        run = 1
+        while run < len(mesh_dims) and mesh_dims[run - 1] < mesh_dims[run]:
+            run += 1
+        for mesh_dim in mesh_dims[run:]:
+            placements[mesh_dim] = Replicate()
+    return tuple(placements)
+
+
 def register_op_strategy_map(
     aten_op_overload: torch._ops.OpOverload,
     local_op_name: Callable[..., torch.Tensor],
     schema_info: RuntimeSchemaInfo | None = None,
     strict_view: bool = False,
+    replicate_out_of_order_shards: bool = False,
+    decompose_mask_partial_inputs: bool = False,
 ) -> None:
     """
     Helper that registers strategies for view-like operators that follow a pattern:
       (1) define the way input dims are split/combined to form output dims (dim_maps)
       (2) register a strategy for the op schema that uses the dim_map as a sharding prop rule
 
-    strict_view: if True, we will error out if the view-operation would require resharding the input.
-       Currently, this should be set to 'true' for any "view" ops.
-       We could diverge behavior for "reshape" ops which could perform a redistribute implicitly.
+    strict_view: if True, raise instead of redistributing the input when the rule cannot keep
+       a shard, except for the layouts the rule records in ``strict_replicate_fallback``; if
+       False, redistribute silently. The view and squeeze registrations set it.
+    replicate_out_of_order_shards: if True, first replicate the input's shards that a
+       default-order spec cannot describe (see ``_replicate_out_of_order_shards``).
+    decompose_mask_partial_inputs: if True, inputs with a ``_MaskPartial`` placement use the
+       op's decomposition instead of this strategy (see ``ShardingPropagator``).
     """
+    if strict_view and (replicate_out_of_order_shards or decompose_mask_partial_inputs):
+        raise ValueError("A strict view must not redistribute its input.")
     dim_map: Callable[..., DimMap] = dim_maps[local_op_name]
 
     @register_op_strategy(aten_op_overload, schema_info=schema_info)
@@ -1393,9 +1450,13 @@ def register_op_strategy_map(
         output_strategy = OpStrategy([])
         for input_placement_strategy in input_strategy.strategies:
             input_src_spec = input_placement_strategy.output_spec
-
+            input_src_placements = (
+                _replicate_out_of_order_shards(input_src_spec)
+                if replicate_out_of_order_shards
+                else input_src_spec.placements
+            )
             input_tgt_placements, output_placements = propagate_shape_and_sharding(
-                input_src_spec.placements,
+                input_src_placements,
                 tuple(global_in_shape),
                 rules,
                 mesh.shape,
@@ -1431,6 +1492,12 @@ def register_op_strategy_map(
 
         return output_strategy
 
+    if decompose_mask_partial_inputs:
+        sharding_prop = DTensor._op_dispatcher.sharding_propagator
+        sharding_prop.decompose_mask_partial_strategy_funcs[aten_op_overload] = (
+            reshape_strategy
+        )
+
 
 register_op_strategy_map(aten.squeeze.default, torch.squeeze, strict_view=True)
 register_op_strategy_map(aten.squeeze_.default, torch.squeeze, strict_view=True)
@@ -1458,6 +1525,35 @@ register_op_strategy_map(
     schema_info=RuntimeSchemaInfo(1),
     strict_view=True,
 )
+register_op_strategy_map(
+    aten.squeeze_copy.default,
+    torch.squeeze_copy,
+    replicate_out_of_order_shards=True,
+    decompose_mask_partial_inputs=True,
+)
+register_op_strategy_map(
+    aten.squeeze_copy.dim,
+    torch.squeeze_copy,
+    schema_info=RuntimeSchemaInfo(1),
+    replicate_out_of_order_shards=True,
+    decompose_mask_partial_inputs=True,
+)
+register_op_strategy_map(
+    aten.squeeze_copy.dims,
+    torch.squeeze_copy,
+    schema_info=RuntimeSchemaInfo(1),
+    replicate_out_of_order_shards=True,
+    decompose_mask_partial_inputs=True,
+)
+# The export TP pass does not apply the local-arg rewrites that DTensor dispatch
+# makes after these strategies (squeeze only global singletons), so it keeps its
+# replicated path for squeeze_copy while one of them is the op's rule.
+_SQUEEZE_COPY_STRATEGIES: dict[
+    torch._ops.OpOverload, Callable[[OpSchema], StrategyType]
+] = {
+    op: DTensor._op_dispatcher.sharding_propagator.op_strategy_funcs[op]
+    for op in (aten.squeeze_copy.default, aten.squeeze_copy.dim, aten.squeeze_copy.dims)
+}
 register_op_strategy_map(
     aten.view.default,
     Tensor.view,
