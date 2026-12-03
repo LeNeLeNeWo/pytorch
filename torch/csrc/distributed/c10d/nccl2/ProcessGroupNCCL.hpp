@@ -44,7 +44,6 @@
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 
-#include <torch/csrc/distributed/c10d/nccl2/Batch.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NcclApi.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
@@ -83,9 +82,6 @@ TORCH_API void waitForNcclChildComm(
     bool expect_child,
     std::chrono::milliseconds timeout,
     std::string_view operation);
-
-// A coalescing window's batch result; defined in ProcessGroupNCCLBackend.cpp.
-struct CoalescedBatchResult;
 
 // Custom exception class for better error handling
 class NCCLException : public std::exception {
@@ -269,6 +265,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 #endif
   }
   void startCoalescing() override;
+  void cancelCoalescing();
   c10::intrusive_ptr<::c10d::Work> endCoalescing() override;
   void startTimeEstimate() override;
   float endTimeEstimate() override;
@@ -453,13 +450,27 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   c10::intrusive_ptr<WorkNCCL> createWork(
       cudaStream_t stream,
       std::chrono::milliseconds timeout,
-      const std::vector<at::Tensor>& inputTensors = {});
-  c10::intrusive_ptr<WorkNCCL> createWork(
-      cudaStream_t stream,
-      std::chrono::milliseconds timeout,
-      const at::Tensor& inputTensor);
+      at::ArrayRef<at::Tensor> inputs = {},
+      bool retain_inputs = true);
 
  private:
+  // Leave one logical scope. Only the outermost scope issues its native group.
+  void endCoalescedGroup();
+  void cancelCoalescedGroupNoThrow() noexcept;
+  // Issue the open native group while preserving the enclosing logical window.
+  void flushCoalescedGroup();
+  // Poll the native end result before recording each work's completion event.
+  void finishCoalescedGroup(
+      ncclResult_t result,
+      bool simulated = false,
+      bool cancelled = false);
+  std::optional<ncclResult_t> endCoalescedGroupForCancellation();
+  void closeCoalescing();
+  void finishWork(
+      const c10::intrusive_ptr<WorkNCCL>& work,
+      cudaStream_t stream,
+      bool async_op);
+
   // RAII helper that cleans up NCCL premul-sum reduction ops. Built from a
   // c10d::ReduceOp (the premul factor is read from its supplement).
   struct RedOpRAII {
@@ -534,10 +545,6 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       int src,
       bool async_op,
       std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> batch_op_issue(
-      const std::vector<BatchSendRecv::P2POp>& ops,
-      bool async_op,
-      std::chrono::milliseconds timeout);
   MaterializedCollectiveConfig materializeConfig(
       const OptionalCollectiveConfig& config);
   c10::intrusive_ptr<WorkNCCL> broadcastImpl(
@@ -570,7 +577,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const at::Tensor& input,
       bool async_op,
       std::chrono::milliseconds timeout,
-      const MaterializedCollectiveConfig& config = {});
+      const MaterializedCollectiveConfig& config = {},
+      at::ArrayRef<at::Tensor> outputList = {});
   c10::intrusive_ptr<WorkNCCL> reduce_scatter(
       at::Tensor& output,
       const std::vector<at::Tensor>& input_list,
@@ -756,18 +764,16 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::unordered_map<int64_t, ::c10d::AbortHook> abortHooks_;
   std::mutex abort_hooks_mutex_;
 
-  // Active coalescing batch (port of BackendWrapper). Engaged between
-  // startCoalescing() and endCoalescing(); send()/recv() append into it.
-  std::optional<BatchSendRecv> coalescing_batch_;
-  // Works enqueued while coalescing_batch_ is engaged; endCoalescing()
-  // returns a work covering all of them.
-  std::vector<c10::intrusive_ptr<WorkNCCL>> coalescing_works_;
-  // Shared by the batch's send()/recv() sentinels; filled in endCoalescing().
-  std::shared_ptr<CoalescedBatchResult> coalescing_result_;
+  // Issuance is serialized by the caller, as in the legacy NCCL backend.
+  size_t coalescing_depth_ = 0;
+  bool nccl_group_active_ = false;
+  // Only the issuing thread can close a native NCCL group during abort.
+  std::atomic<std::thread::id> native_group_thread_{std::thread::id{}};
+  std::vector<c10::intrusive_ptr<WorkNCCL>> pending_works_;
+  size_t issued_works_ = 0;
+  std::vector<std::shared_ptr<const void>> coalescing_configs_;
 
-  // Configs issued between startTimeEstimate() and endTimeEstimate().
   bool time_estimate_active_ = false;
-  std::vector<std::shared_ptr<const void>> time_estimate_configs_;
 
   std::unordered_map<
       unsigned long long,

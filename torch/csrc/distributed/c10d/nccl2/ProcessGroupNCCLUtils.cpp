@@ -13,6 +13,7 @@
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NCCLCachingAllocatorHook.hpp>
 #include <algorithm>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -486,26 +487,20 @@ bool ProcessGroupNCCL::getGraphCaptureMode() {
 c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createWork(
     cudaStream_t stream,
     std::chrono::milliseconds timeout,
-    const std::vector<at::Tensor>& inputTensors) {
-  // Only create the work object without enqueuing it
+    at::ArrayRef<at::Tensor> inputs,
+    bool retain_inputs) {
+  const bool grouped = nccl_group_active_;
   auto [workTimeout, ownedTimeout] = applyEphemeralTimeout(timeout);
-  auto work =
-      c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensors);
+  auto work = c10::make_intrusive<WorkNCCL>(
+      this,
+      stream,
+      workTimeout,
+      (retain_inputs || grouped) ? inputs : at::TensorList{});
   work->setOwnedEphemeralTimeout(ownedTimeout);
   work->setSequenceNumber(sequence_number_);
-  return work;
-}
-
-c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createWork(
-    cudaStream_t stream,
-    std::chrono::milliseconds timeout,
-    const at::Tensor& inputTensor) {
-  // Single-tensor overload to avoid vector allocation
-  auto [workTimeout, ownedTimeout] = applyEphemeralTimeout(timeout);
-  auto work =
-      c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensor);
-  work->setOwnedEphemeralTimeout(ownedTimeout);
-  work->setSequenceNumber(sequence_number_);
+  if (grouped) {
+    pending_works_.push_back(work);
+  }
   return work;
 }
 
@@ -531,13 +526,24 @@ void ProcessGroupNCCL::addEphemeralTimeout(
   ephemeral_timeout_active_ += timeout;
 }
 
+void ProcessGroupNCCL::finishWork(
+    const c10::intrusive_ptr<WorkNCCL>& work,
+    cudaStream_t stream,
+    bool async_op) {
+  if (nccl_group_active_) {
+    work->acceptedInGroup_ = true;
+    work->deferSyncWait_ = !async_op;
+    work->recordEnd(/*record_event=*/false);
+    return;
+  }
+  work->runOutputCopies();
+  work->recordEnd();
+  enqueueWork(work, stream);
+}
+
 void ProcessGroupNCCL::enqueueWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
     cudaStream_t stream) {
-  if (coalescing_batch_) {
-    coalescing_works_.push_back(work);
-  }
-
   // In graph capture mode, keep the completion state and events alive until
   // the graph gets destroyed, organized per graph.
   if (getGraphCaptureMode()) {
@@ -599,6 +605,15 @@ void ProcessGroupNCCL::drainRetiredGraphWork() {
 
 cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
   c10::cuda::CUDAGuard gpuGuard(device_);
+  if (coalescing_depth_ && !nccl_group_active_) {
+    NCCL_CHECK(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->groupStart(),
+        "NCCL GroupStart failed");
+    nccl_group_active_ = true;
+    native_group_thread_ = std::this_thread::get_id();
+  }
   auto device = device_.index();
   auto current_stream = at::cuda::getCurrentCUDAStream(device);
   if (!async_op) {
