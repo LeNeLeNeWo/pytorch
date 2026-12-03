@@ -33,6 +33,7 @@ from torch.distributed.tensor._ops._einsum_strategy import (
 from torch.distributed.tensor._ops._math_ops import common_reduction_strategy
 from torch.distributed.tensor._ops.utils import replicate_op_strategy
 from torch.distributed.tensor.debug import CommDebugMode
+from torch.distributed.tensor.experimental import register_sharding
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -52,6 +53,9 @@ try:
     from torch.utils._cxx_pytree import tree_leaves
 except ImportError:
     from torch.utils._pytree import tree_leaves  # type: ignore[no-redef]
+
+
+aten = torch.ops.aten
 
 
 def extract_tensor_meta(t) -> TensorMeta:
@@ -517,6 +521,163 @@ class TestEmptyChannelShardStrategy(TestCase):
             out = propagator.propagate_op_sharding_non_cached(schema)
             self.assertEqual(out.output_spec.placements, (Replicate(),))
             self.assertTrue(out.needs_redistribute)
+
+    def _propagate_batch_norm(
+        self, device_type, op, channels, stats, *scalars, x_placement=Shard(1), out=None
+    ):
+        # Propagates a batch_norm op on a mesh of 3 ranks and returns the
+        # placements of its first output. stats=None leaves out the optional
+        # running stats, which keeps the decomposition path cheap.
+        mesh = DeviceMesh(device_type, torch.arange(3), _init_backend=False)
+
+        def spec(shape, placement, dtype=torch.float32):
+            t = torch.empty(shape, device="meta", dtype=dtype)
+            meta = TensorMeta(t.shape, t.stride(), t.dtype)
+            return DTensorSpec(mesh, (placement,), tensor_meta=meta)
+
+        activation = (2, channels, 3, 3)
+        x, grad_out = spec(activation, x_placement), spec(activation, Shard(1))
+        weight, bias, save_mean, save_var = (
+            spec((channels,), Shard(0)) for _ in range(4)
+        )
+        running = [None, None]
+        if stats is not None:
+            running = [spec((channels,), stats) for _ in range(2)]
+        backward = (grad_out, x, weight, *running, save_mean, save_var)
+        args = {
+            aten.native_batch_norm_backward.default: (*backward, *scalars),
+            aten.batch_norm_backward.default: (
+                *backward,
+                *scalars,
+                spec((0,), Replicate(), torch.uint8),
+            ),
+            aten.miopen_batch_norm_backward.default: (
+                x,
+                grad_out,
+                *backward[2:],
+                *scalars,
+            ),
+        }.get(op, (x, weight, bias, *running, *scalars))
+        kwargs = {}
+        if out is not None:
+            save = Shard(0) if out.is_shard() else Replicate()
+            kwargs["out"] = spec(activation, out)
+            kwargs["save_mean"] = spec((channels,), save)
+            kwargs["save_invstd"] = spec((channels,), save)
+        schema = OpSchema(op, args, kwargs)
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        output_spec = propagator.propagate_op_sharding_non_cached(schema).output_spec
+        return output_spec[0].placements
+
+    def test_batch_norm_decomposition_path(self):
+        # cudnn_batch_norm, miopen_batch_norm and miopen_batch_norm_backward get
+        # their strategies from their decompositions, and their selection is
+        # checked all the same: the 4 channels of 3 ranks are gathered, while 6
+        # channels sharded like their running stats stay sharded.
+        for op in (aten.cudnn_batch_norm.default, aten.miopen_batch_norm.default):
+            out = self._propagate_batch_norm("cpu", op, 4, Replicate(), True, 0.1, 1e-5)
+            self.assertEqual(out, (Replicate(),), msg=str(op))
+            out = self._propagate_batch_norm("cpu", op, 6, Shard(0), True, 0.1, 1e-5)
+            self.assertEqual(out, (Shard(1),), msg=str(op))
+        op = aten.miopen_batch_norm_backward.default
+        out = self._propagate_batch_norm("cpu", op, 4, None, 1e-5)
+        self.assertEqual(out, (Replicate(),))
+
+    def test_batch_norm_training_ops(self):
+        # Ops without a training argument (_batch_norm_with_update and its
+        # functional variant), functional variants, whose stats may move, and
+        # batch_norm_backward, which has no strategy, gather the 4 channels too.
+        cases = [
+            (aten._batch_norm_with_update.default, Replicate(), (0.1, 1e-5)),
+            (aten._batch_norm_with_update_functional.default, Shard(0), (0.1, 1e-5)),
+            (
+                aten._native_batch_norm_legit_functional.default,
+                Shard(0),
+                (True, 0.1, 1e-5),
+            ),
+            (aten.batch_norm_backward.default, None, (True, 1e-5, [True] * 3)),
+        ]
+        for op, stats, scalars in cases:
+            out = self._propagate_batch_norm("cpu", op, 4, stats, *scalars)
+            self.assertEqual(out, (Replicate(),), msg=str(op))
+
+    def test_batch_norm_running_stats_stay(self):
+        # In training, running stats sharded like the input channels cannot move
+        # without losing their in-place update, and keeping them leaves the last
+        # of 3 ranks none of the 4 channels, so propagation raises. The error
+        # suggests giving every rank a channel only if the input is sharded so.
+        op = aten.cudnn_batch_norm.default
+        msg = "Replicate running_mean and running_var, or give every rank"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            self._propagate_batch_norm("cpu", op, 4, Shard(0), True, 0.1, 1e-5)
+        op = aten.native_batch_norm.default
+        msg = r"Replicate running_mean and running_var\.$"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            self._propagate_batch_norm(
+                "cpu", op, 4, Shard(0), True, 0.1, 1e-5, x_placement=Replicate()
+            )
+        # _batch_norm_with_update has no training argument and always trains.
+        # Its running stats are updated in place, so sharded ones stay put just
+        # the same, and with them the empty channel shard: that raises.
+        op = aten._batch_norm_with_update.default
+        with self.assertRaisesRegex(RuntimeError, "in-place update"):
+            self._propagate_batch_norm("cpu", op, 4, Shard(0), 0.1, 1e-5)
+        # A register_sharding rule may offer no all-Replicate strategy, and then
+        # nothing sharded is what blocks: here the only candidate leaves a rank
+        # empty and moves the replicated stats, and the error names no tensor.
+        op = aten.cudnn_batch_norm.default
+
+        def channels_only(*args):
+            return [
+                (
+                    [Shard(1), Shard(0), Shard(0), Replicate()],
+                    [Shard(1)] + [Shard(0)] * 4,
+                )
+            ]
+
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        msg = (
+            "no candidate strategy gives every rank at least one of the input's 4 "
+            r"channels on mesh \(3,\) and keeps running_mean and running_var where "
+            r"they are\.$"
+        )
+        with (
+            patch.dict(propagator.op_strategy_funcs),
+            patch.dict(propagator.op_to_schema_info),
+        ):
+            register_sharding(op)(channels_only)
+            with self.assertRaisesRegex(RuntimeError, msg):
+                self._propagate_batch_norm("cpu", op, 4, Replicate(), True, 0.1, 1e-5)
+
+    def test_batch_norm_out_overload(self):
+        # out= overloads have the strategies of their default overloads, kept to
+        # the placements of the out tensors, and are checked the same way: in
+        # training and in eval, channel-sharded out tensors leave no strategy
+        # that gives every rank channels, so propagation raises.
+        op = aten.native_batch_norm.out
+        for training in (True, False):
+            msg = "out= tensors keep their placements. Replicate out, save_mean"
+            with self.assertRaisesRegex(RuntimeError, msg):
+                self._propagate_batch_norm(
+                    "cpu", op, 4, Replicate(), training, 0.1, 1e-5, out=Shard(1)
+                )
+
+    def test_batch_norm_every_device_and_mode(self):
+        # The check does not depend on the device or mode: the 4 channels of 3
+        # ranks are gathered in eval and in backward on every device, also where
+        # the kernel would accept 0 channels (CPU eval forward, CUDA backward).
+        mask = [True, False, False]
+        for device_type in ("cpu", "cuda", "mps"):
+            op = aten.native_batch_norm.default
+            out = self._propagate_batch_norm(
+                device_type, op, 4, Shard(0), False, 0.1, 1e-5
+            )
+            self.assertEqual(out, (Replicate(),), msg=device_type)
+            op = aten.native_batch_norm_backward.default
+            out = self._propagate_batch_norm(
+                device_type, op, 4, Shard(0), False, 1e-5, mask
+            )
+            self.assertEqual(out, (Replicate(),), msg=device_type)
 
 
 # -------------Test op strategy registration-------------
