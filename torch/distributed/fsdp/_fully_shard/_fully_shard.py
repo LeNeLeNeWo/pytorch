@@ -379,9 +379,55 @@ class FSDPModule:
         the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
         to preserve it.
         """
-        state = self._get_fsdp_state()
-        for fsdp_param_group in state._fsdp_param_groups:
-            fsdp_param_group.reshard()
+        self._get_fsdp_state()._reshard()
+
+    def set_isolated_pass(self, isolated_pass: bool) -> None:
+        """
+        Marks this module as running isolated forward/backward passes on its
+        own (for example, chunked loss passes through an output projection
+        after the root module's forward). This is a pure state toggle that
+        issues no collectives; calling ``set_isolated_pass(False)`` is always
+        safe in a ``finally`` block, including after exceptions.
+
+        While ``isolated_pass=True``:
+
+        - Parameters unshard lazily on the first forward (if sharded) and stay
+          unsharded across subsequent forwards and backwards.
+        - Backwards accumulate gradients without reducing them and leave other
+          FSDP modules' parameters, pending gradients, and prefetch order
+          untouched.
+        - Running another FSDP module's forward or backward, or calling
+          :meth:`reshard` on this module, raises ``RuntimeError``.
+
+        After ``set_isolated_pass(False)``:
+
+        - For forward-only passes (e.g. ``torch.no_grad``), call :meth:`reshard`
+          explicitly if you want to release full parameters.
+        - If an outer backward through the rest of the model follows, run it
+          normally; shared groups (e.g. ``fully_shard([norm, output])``) stay
+          unsharded for that backward without re-gathering, and any pending
+          gradients are reduced when the outer backward finishes.
+        - If no outer backward follows (e.g. frozen decoder), call
+          :meth:`finish_isolated_backward` explicitly.
+
+        Args:
+            isolated_pass (bool): Whether to enable or disable isolated pass
+                mode on this module.
+        """
+        self._get_fsdp_state().set_isolated_pass(isolated_pass)
+
+    def finish_isolated_backward(self) -> None:
+        """
+        Finishes the FSDP tree's backward pass after backward(s) ran under
+        :meth:`set_isolated_pass` and no outer backward through the rest of the
+        model will follow (for example, a chunked loss with a frozen decoder).
+
+        Call :meth:`set_isolated_pass(False)` first. Reduces and reshards any
+        accumulated gradients according to current FSDP settings (or marks them
+        pending when :meth:`set_manual_backward_finalization` is enabled), and
+        waits for reductions when :meth:`set_is_last_backward` is true.
+        """
+        self._get_fsdp_state().finish_isolated_backward()
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """
